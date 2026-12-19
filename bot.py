@@ -1,130 +1,210 @@
 import asyncio
-import logging
+import json
 import os
-import sqlite3
+from pathlib import Path
+
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import CommandStart
-from aiogram.types import Message
-
-logging.basicConfig(level=logging.INFO)
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "9215051614:AAH92jdPhzbvqYIZK2KEbJC1iENN_HCZFYE")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "812148481"))
 CHANNEL_USERNAME = os.getenv("CHANNEL_USERNAME", "@Rivojlanish_maktabi1")
-REFERRAL_TARGET = 10
-DB_PATH = "referal_bot.db"
+CHANNEL_URL = "https://t.me/Rivojlanish_maktabi1"
+REF_TARGET = 10
 
-conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-cursor = conn.cursor()
-cursor.execute(
-    """
-    CREATE TABLE IF NOT EXISTS users (
-        user_id INTEGER PRIMARY KEY,
-        referred_by INTEGER,
-        referrals_count INTEGER DEFAULT 0,
-        reward_granted INTEGER DEFAULT 0
+DATA_FILE = Path("referrals_data.json")
+
+
+def load_data() -> dict:
+    if not DATA_FILE.exists():
+        return {"users": {}}
+    try:
+        with DATA_FILE.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+            if "users" not in data:
+                data["users"] = {}
+            return data
+    except Exception:
+        return {"users": {}}
+
+
+def save_data(data: dict) -> None:
+    with DATA_FILE.open("w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+
+
+def get_user(data: dict, user_id: int) -> dict:
+    key = str(user_id)
+    if key not in data["users"]:
+        data["users"][key] = {
+            "referrals": 0,
+            "referred_by": None,
+            "pending_referrer": None,
+            "counted": False,
+            "admin_notified": False,
+        }
+    return data["users"][key]
+
+
+def join_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="📢 Kanalga a’zo bo‘lish", url=CHANNEL_URL)],
+            [InlineKeyboardButton(text="✅ A’zo bo‘ldim (Tekshirish)", callback_data="check_sub")],
+        ]
     )
-    """
-)
-conn.commit()
 
 
-def get_or_create_user(user_id: int, referrer_id: int | None = None):
-    cursor.execute("SELECT user_id, referred_by, referrals_count, reward_granted FROM users WHERE user_id = ?", (user_id,))
-    row = cursor.fetchone()
-    if row is None:
-        valid_referrer = referrer_id if (referrer_id and referrer_id != user_id) else None
-        cursor.execute(
-            "INSERT INTO users (user_id, referred_by, referrals_count, reward_granted) VALUES (?, ?, 0, 0)",
-            (user_id, valid_referrer),
-        )
-        conn.commit()
-        if valid_referrer is not None:
-            cursor.execute("SELECT user_id FROM users WHERE user_id = ?", (valid_referrer,))
-            if cursor.fetchone() is not None:
-                cursor.execute(
-                    "UPDATE users SET referrals_count = referrals_count + 1 WHERE user_id = ?",
-                    (valid_referrer,),
-                )
-                conn.commit()
-        cursor.execute("SELECT user_id, referred_by, referrals_count, reward_granted FROM users WHERE user_id = ?", (user_id,))
-        row = cursor.fetchone()
-    return row
+def welcome_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text="🔗 Taklif havolasini olish", callback_data="get_my_link")],
+            [InlineKeyboardButton(text="📢 Kanalga o‘tish", url=CHANNEL_URL)],
+        ]
+    )
 
 
 async def is_subscribed(bot: Bot, user_id: int) -> bool:
     try:
         member = await bot.get_chat_member(chat_id=CHANNEL_USERNAME, user_id=user_id)
-        return member.status in {"member", "administrator", "creator"}
-    except Exception as exc:
-        logging.warning("Subscription check failed: %s", exc)
+        return member.status in ("member", "administrator", "creator")
+    except Exception:
         return False
 
 
-dp = Dispatcher()
+def format_user_label(user) -> str:
+    if getattr(user, "username", None):
+        return f"@{user.username}"
+    full_name = getattr(user, "full_name", None)
+    if full_name:
+        return full_name
+    return f"ID {user.id}"
 
 
-@dp.message(CommandStart())
-async def cmd_start(message: Message, bot: Bot):
-    user_id = message.from_user.id
-    parts = (message.text or "").split(maxsplit=1)
-    referrer_id = None
-    if len(parts) > 1 and parts[1].isdigit():
-        referrer_id = int(parts[1])
+async def finalize_subscription_and_referral(bot: Bot, user, target_message: Message) -> None:
+    data = load_data()
+    user_rec = get_user(data, user.id)
 
-    _, _, refs, reward_granted = get_or_create_user(user_id, referrer_id)
-    subscribed = await is_subscribed(bot, user_id)
-    me = await bot.get_me()
-    ref_link = f"https://t.me/{me.username}?start={user_id}"
+    pending_ref = user_rec.get("pending_referrer")
+    already_counted = user_rec.get("counted", False)
 
-    if referrer_id and referrer_id != user_id:
-        cursor.execute("SELECT referrals_count, reward_granted FROM users WHERE user_id = ?", (referrer_id,))
-        ref_row = cursor.fetchone()
-        if ref_row:
-            ref_count, ref_reward = ref_row
-            if ref_count >= REFERRAL_TARGET and ref_reward == 0:
-                cursor.execute("UPDATE users SET reward_granted = 1 WHERE user_id = ?", (referrer_id,))
-                conn.commit()
-                try:
-                    await bot.send_message(
-                        referrer_id,
-                        "Tabriklaymiz! Siz 10 ta referal yig‘dingiz. Bepul 1 oylik kurs va yopiq guruh uchun admin bilan bog‘laning.",
-                    )
-                    await bot.send_message(
-                        ADMIN_ID,
-                        f"Yangi referal maqsadi bajarildi: foydalanuvchi ID {referrer_id} ({ref_count} ta referal).",
-                    )
-                except Exception as exc:
-                    logging.warning("Failed to notify referrer/admin: %s", exc)
+    if (
+        not already_counted
+        and pending_ref is not None
+        and int(pending_ref) != int(user.id)
+    ):
+        ref_id = int(pending_ref)
+        ref_rec = get_user(data, ref_id)
+        ref_rec["referrals"] = int(ref_rec.get("referrals", 0)) + 1
+        user_rec["referred_by"] = ref_id
+        user_rec["counted"] = True
+        user_rec["pending_referrer"] = None
 
-    status_text = "Obuna tasdiqlandi." if subscribed else f"Avval {CHANNEL_USERNAME} kanaliga obuna bo‘ling."
-    reward_text = "Bepul kurs sharti bajarilgan." if reward_granted else f"Maqsad: {refs}/{REFERRAL_TARGET} ta referal."
+        if ref_rec["referrals"] >= REF_TARGET and not ref_rec.get("admin_notified", False):
+            ref_rec["admin_notified"] = True
+            user_label = format_user_label(user)
+            # Agar taklif qiluvchining labeli bazada bo'lsa, uni ham ko'rsatish mumkin
+            ref_label = ref_rec.get("label") or f"ID {ref_id}"
+            try:
+                await bot.send_message(
+                    chat_id=ADMIN_ID,
+                    text=(
+                        "🎉 <b>Tabriklaymiz, yangi marraga yetildi!</b>\n\n"
+                        f"👤 Foydalanuvchi: <b>{ref_label}</b>\n"
+                        f"👥 Takliflar soni: <b>{ref_rec['referrals']} / {REF_TARGET} ta</b> ✅\n"
+                        f"🆕 Oxirgi qo‘shilgan: <b>{user_label}</b>\n"
+                        "📩 Siz guruh havolasini yuborishingiz mumkin!"
+                    ),
+                    parse_mode="HTML",
+                )
+            except Exception:
+                pass
 
-    await message.answer(
-        f"Rivojlanish maktabi botiga xush kelibsiz!\n\n"
-        f"{status_text}\n"
-        f"{reward_text}\n\n"
-        f"Sizning shaxsiy taklif havolangiz:\n{ref_link}"
+    user_rec["label"] = format_user_label(user)
+    save_data(data)
+
+    await target_message.answer(
+        "🎉 <b>Tabriklaymiz, kanalga xush kelibsiz!</b>\n\n"
+        "✅ Obuna tasdiqlandi.\n"
+        f"📊 Sizning takliflaringiz: <b>{user_rec['referrals']} / {REF_TARGET} ta</b>\n\n"
+        "Endi quyidagi tugma orqali o‘z shaxsiy taklif havolangizni oling:",
+        reply_markup=welcome_keyboard(),
+        parse_mode="HTML",
     )
 
 
-@dp.message(F.text == "/stats")
-async def cmd_stats(message: Message):
-    user_id = message.from_user.id
-    cursor.execute("SELECT referrals_count, reward_granted FROM users WHERE user_id = ?", (user_id,))
-    row = cursor.fetchone()
-    if not row:
-        await message.answer("Avval /start bosing.")
-        return
-    refs, reward_granted = row
-    await message.answer(
-        f"Referallaringiz soni: {refs}/{REFERRAL_TARGET}\n"
-        f"Mukofot holati: {'Berilgan / tasdiqlangan' if reward_granted else 'Hali yetarli emas'}"
-    )
-
-
-async def main():
+async def main() -> None:
     bot = Bot(token=BOT_TOKEN)
+    dp = Dispatcher()
+
+    @dp.message(CommandStart())
+    async def cmd_start(message: Message) -> None:
+        user = message.from_user
+        data = load_data()
+        user_rec = get_user(data, user.id)
+        user_rec["label"] = format_user_label(user)
+
+        # /start <referrer_id> argumentini olish
+        args = ""
+        if message.text:
+            parts = message.text.split(maxsplit=1)
+            if len(parts) == 2:
+                args = parts[1].strip()
+
+        if args.isdigit() and not user_rec.get("counted", False):
+            ref_id = int(args)
+            if ref_id != user.id and user_rec.get("referred_by") is None:
+                user_rec["pending_referrer"] = ref_id
+
+        save_data(data)
+
+        if not await is_subscribed(bot, user.id):
+            await message.answer(
+                "👋 <b>Rivojlanish maktabi botiga xush kelibsiz!</b>\n\n"
+                "📢 Davom etish uchun avval <b>Rivojlanish maktabi</b> kanaliga a’zo bo‘ling, "
+                "keyin <b>«A’zo bo‘ldim (Tekshirish)»</b> tugmasini bosing.",
+                reply_markup=join_keyboard(),
+                parse_mode="HTML",
+            )
+            return
+
+        await finalize_subscription_and_referral(bot, user, message)
+
+    @dp.callback_query(F.data == "check_sub")
+    async def cb_check_sub(callback: CallbackQuery) -> None:
+        user = callback.from_user
+        if not await is_subscribed(bot, user.id):
+            await callback.answer(
+                "❌ Hali kanalga a’zo bo‘lmagansiz. Avval kanalga kiring!",
+                show_alert=True,
+            )
+            return
+
+        await callback.answer("✅ Obuna tasdiqlandi!")
+        await finalize_subscription_and_referral(bot, user, callback.message)
+
+    @dp.callback_query(F.data == "get_my_link")
+    async def cb_get_my_link(callback: CallbackQuery) -> None:
+        bot_info = await bot.get_me()
+        link = f"https://t.me/{bot_info.username}?start={callback.from_user.id}"
+        data = load_data()
+        user_rec = get_user(data, callback.from_user.id)
+        count = int(user_rec.get("referrals", 0))
+
+        await callback.message.answer(
+            "🔗 <b>Sizning shaxsiy taklif havolangiz:</b>\n"
+            f"{link}\n\n"
+            f"📊 Hozirgi natija: <b>{count} / {REF_TARGET} ta</b>",
+            parse_mode="HTML",
+        )
+        await callback.answer()
+
     await dp.start_polling(bot)
 
 
